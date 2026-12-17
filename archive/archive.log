@@ -1,0 +1,2 @@
+{"timestamp": "2026-12-17T17:18:59.472718+05:30", "process_id": 67120, "thread_id": 138821978378368, "user_id": 1, "event": "TEST_EVENT", "status": "SUCCESS", "details": {"message": "BusFlow logger test"}}
+{"timestamp": "2026-12-17T17:31:52.497683+05:30", "process_id": 68123, "thread_id": 129000659732160, "user_id": 2, "event": "BOOKING_CONFIRMED", "status": "SUCCESS", "details": {"journey_id": 2, "total_seats": 2, "booking_ids": [17, 18]}}

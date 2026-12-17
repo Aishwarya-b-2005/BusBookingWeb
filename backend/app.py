@@ -1,13 +1,246 @@
-from flask import Flask,jsonify,request
-from sqlalchemy import text,bindparam
-from datetime import datetime,date
-from database import db,get_database_url
+import os
+from flask import Flask, jsonify, request
+from sqlalchemy import text, bindparam
+from datetime import datetime, date
+from .database import db, get_database_url
+from .admin import admin_bp
+from backend.activity_logger import log_activity
 
 app = Flask(__name__)
+from dotenv import load_dotenv
+load_dotenv()
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
+
+if not app.config["SECRET_KEY"]:
+    raise RuntimeError("SECRET_KEY is missing from .env")
+
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = False
+
 app.config["SQLALCHEMY_DATABASE_URI"] = get_database_url()
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False  # disables Flask-SQLAlchemy's internal event-tracking system to save memory and improve performance.
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db.init_app(app)
+app.register_blueprint(admin_bp)
+
+def check_allocate_buses(journey_id):
+    config = db.session.execute(text('''
+        select additional_bus_count,maximum_bus_count,maximum_load_factor from system_config 
+        where config_id = 1 for update
+    ''')).first()
+
+    if not config:
+        raise Exception("System config not found")
+
+    trigger_journey = db.session.execute(text('''
+        select journey_id,dept_time from journeys where journey_id = :journey_id and status = 'SCHEDULED'
+    '''),{
+        "journey_id" : journey_id
+    }).first()
+
+    if not trigger_journey:
+        return {"allocated": False, "reason": "Journey unavailable"}
+
+    travel_date = trigger_journey.dept_time.date()
+
+    daily_capacity = db.session.execute(
+        text("""
+            select
+                coalesce(sum((
+                    select count(*)
+                    from seats s
+                    where s.bus_id = j.bus_id
+                      and s.seat_status = 'ACTIVE'
+                )), 0) as total_seats,
+
+                coalesce(sum((
+                    select count(*)
+                    from bookings b
+                    where b.journey_id = j.journey_id
+                      and b.booking_status = 'CONFIRMED'
+                )), 0) as total_bookings
+
+            from journeys j
+            where j.status = 'SCHEDULED'
+              and j.dept_time >= cast(:travel_date as date)
+              and j.dept_time < cast(:travel_date as date)
+                                  + interval '1 day'
+        """),
+        {"travel_date": travel_date}
+    ).first()
+
+
+    totalseats = int(daily_capacity.total_seats)
+    totalbookings = int(daily_capacity.total_bookings)
+
+    if totalseats == 0:
+        return {"allocated": False, "reason": "No scheduled seats"}
+    
+    loadfactor = totalbookings/totalseats
+
+    if loadfactor < float(config.maximum_load_factor):
+        return {"allocated": False, "load_factor": round(loadfactor, 4), "reason": "Load factor below threshold"}
+
+    curr_bus_count = db.session.execute(text('''
+        select count(*) from buses
+    ''')).scalar_one()
+
+    bus_toadd = min(config.additional_bus_count,config.maximum_bus_count - curr_bus_count)
+    if bus_toadd <= 0:
+        return {"allocated": False, "load_factor": round(loadfactor, 4),"reason": "Maximum bus limit reached"
+        }
+
+    busiest_route = db.session.execute(
+    text("""
+        select
+            j.route_id,
+            count(b.booking_id) as confirmed_bookings
+        from journeys j
+        left join bookings b
+            on b.journey_id = j.journey_id
+            and b.booking_status = 'CONFIRMED'
+        where j.status = 'SCHEDULED'
+          and j.dept_time >= cast(:travel_date as date)
+          and j.dept_time < cast(:travel_date as date)
+                              + interval '1 day'
+        group by j.route_id
+        order by confirmed_bookings desc, j.route_id
+        limit 1
+    """),
+    {"travel_date": travel_date}
+).first()
+
+    if not busiest_route or busiest_route.confirmed_bookings == 0:
+        return {
+            "allocated": False,
+            "reason": "No route has confirmed bookings"
+        }
+
+    route_id = busiest_route.route_id
+
+    # 7. Find the most-booked journey on that route
+    # selected_journey = db.session.execute(
+    #     text("""select j.journey_id, j.route_id, j.dept_time, j.arrival_time
+    #         from journeys j where j.route_id = :route_id and j.status = 'SCHEDULED' and j.dept_time >= cast(:travel_date as date)
+    #         and j.dept_time < cast(:travel_date as date)+ interval '1 day'
+    #         order by (select count(*) from bookings b where b.journey_id = j.journey_id and b.booking_status = 'CONFIRMED') desc,
+    #         j.dept_time, j.journey_id limit 1
+    #     """),
+    #     {
+    #         "route_id": route_id,
+    #         "travel_date": travel_date
+    #     }
+    # ).first()
+    selected_journey = db.session.execute(
+    text("""
+        select
+            j.journey_id,
+            j.route_id,
+            j.dept_time,
+            j.arrival_time,
+            count(b.booking_id) as confirmed_bookings
+        from journeys j
+        left join bookings b
+            on b.journey_id = j.journey_id
+            and b.booking_status = 'CONFIRMED'
+        where j.route_id = :route_id
+          and j.status = 'SCHEDULED'
+          and j.dept_time >= cast(:travel_date as date)
+          and j.dept_time < cast(:travel_date as date)
+                              + interval '1 day'
+        group by
+            j.journey_id,
+            j.route_id,
+            j.dept_time,
+            j.arrival_time
+        order by confirmed_bookings desc, j.dept_time
+        limit 1
+    """),
+    {
+        "route_id": route_id,
+        "travel_date": travel_date
+    }
+).first()
+
+    # 8. Determine the next allocation batch for this date
+    batch_number = db.session.execute(
+        text("""
+            select coalesce(max(batch_number), 0) + 1
+            from daily_bus_allocations
+            where travel_date = :travel_date
+        """),
+        {"travel_date": travel_date}
+    ).scalar_one()
+
+
+
+    created_buses = []
+
+    # 9. Create additional physical buses and their seats
+    for i in range(bus_toadd):
+        bus_number = f"BUS-{curr_bus_count + i + 1:03d}"
+
+        new_bus = db.session.execute(
+            text("""insert into buses (bus_no,capacity,bus_status)
+                values (:bus_no,40,'ACTIVE')returning bus_id, bus_no
+            """),
+            {"bus_no": bus_number}
+        ).first()
+
+        # Create 40 seats for the new bus
+        db.session.execute(
+            text("""insert into seats (bus_id,seat_number,seat_type,seat_status)
+                select :bus_id, seat_number::varchar,'REGULAR','ACTIVE' from generate_series(1, 40) as seat_number
+            """),
+            {"bus_id": new_bus.bus_id}
+        )
+
+        # Create a new journey with the selected journey's details
+        new_journey = db.session.execute(
+            text(""" insert into journeys (bus_id,route_id,dept_time,arrival_time,status)
+                values (:bus_id,:route_id,:dept_time,:arrival_time,'SCHEDULED')
+                returning journey_id
+            """),
+            {
+                "bus_id": new_bus.bus_id,
+                "route_id": selected_journey.route_id,
+                "dept_time": selected_journey.dept_time,
+                "arrival_time": selected_journey.arrival_time
+            }
+        ).first()
+
+        created_buses.append({
+            "bus_id": new_bus.bus_id,
+            "bus_no": new_bus.bus_no,
+            "journey_id": new_journey.journey_id,
+            "seats_created": 40
+        })
+
+    # 10. Record the allocation event
+    db.session.execute(
+        text("""insert into daily_bus_allocations (travel_date,batch_number,trigger_journey_id,route_id,buses_added,load_factor_before)
+            values (:travel_date,:batch_number,:trigger_journey_id,:route_id,:buses_added,:load_factor)
+        """),
+        {
+            "travel_date": travel_date,
+            "batch_number": batch_number,
+            "trigger_journey_id": journey_id,
+            "route_id": route_id,
+            "buses_added": bus_toadd,
+            "load_factor": loadfactor
+        }
+    )
+
+    return {
+        "allocated": True,
+        "travel_date": str(travel_date),
+        "load_factor_before": round(loadfactor, 4),
+        "buses_added": bus_toadd,
+        "route_id": route_id,
+        "new_buses": created_buses
+    }
+    
 
 @app.route("/")
 def home():
@@ -241,6 +474,72 @@ def get_seats(journey_id):
             "error": "Could not retrieve seat availability"
         }), 500
 
+@app.route("/api/journeys/search", methods=["GET"])
+def search_journeys():
+    source = request.args.get("source", "").strip()
+    destination = request.args.get("destination", "").strip()
+    travel_date = request.args.get("date", "").strip()
+
+    if not source or not destination or not travel_date:
+        return jsonify({
+            "error": "Source, destination and date are required"
+        }), 400
+
+    try:
+        date.fromisoformat(travel_date)
+
+        result = db.session.execute(
+            text("""select j.journey_id,j.bus_id,b.bus_no,r.source,r.destination,j.dept_time,j.arrival_time
+                from journeys j join buses b on b.bus_id = j.bus_id join routes r on r.route_id = j.route_id
+                where lower(r.source) = lower(:source) and lower(r.destination) = lower(:destination) and j.dept_time >= cast(:travel_date as date) and j.dept_time < cast(:travel_date as date) + interval '1 day'
+                and j.status = 'SCHEDULED' order by j.dept_time
+            """),
+            {
+                "source": source,
+                "destination": destination,
+                "travel_date": travel_date
+            }
+        ).fetchall()
+
+        journeys = [
+            {
+                "journey_id": row.journey_id,
+                "bus_id": row.bus_id,
+                "bus_no": row.bus_no,
+                "source": row.source,
+                "destination": row.destination,
+                "departure": row.dept_time.isoformat(),
+                "arrival": row.arrival_time.isoformat()
+            }
+            for row in result
+        ]
+        log_activity(
+            event="JOURNEY_SEARCHED",
+            details={
+                "source": source,
+                "destination": destination,
+                "travel_date": travel_date,
+                "results_count": len(journeys)
+            }
+        )
+        return jsonify({
+            "travel_date": travel_date,
+            "total_journeys": len(journeys),
+            "journeys": journeys
+        }), 200
+
+    except ValueError:
+        return jsonify({
+            "error": "Date must be in YYYY-MM-DD format"
+        }), 400
+
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Journey search failed")
+        return jsonify({
+            "error": "Could not search journeys"
+        }), 500
+
 
 @app.route("/api/seat-holds",methods = ['POST'])
 def create_seat_hold():
@@ -407,7 +706,22 @@ def create_seat_hold():
         ]
 
         db.session.commit()
-
+        log_activity(
+            event="SEAT_HOLD_CREATED",
+            user_id=user_id,
+            details={
+                "journey_id": journey_id,
+                "total_seats": len(holds),
+                "hold_ids": [
+                    hold["hold_id"]
+                    for hold in holds
+                ],
+                "seat_ids": [
+                    hold["seat_id"]
+                    for hold in holds
+                ]
+            }
+        )
         return jsonify({
             "message": "All seats held successfully for 5 minutes",
             "journey_id": journey_id,
@@ -424,65 +738,6 @@ def create_seat_hold():
         db.session.rollback()
         app.logger.exception("Multi-seat reservation failed")
         return jsonify({"error": "Could not reserve seats"}), 500
-
-
-@app.route("/api/journeys/search", methods=["GET"])
-def search_journeys():
-    source = request.args.get("source", "").strip()
-    destination = request.args.get("destination", "").strip()
-    travel_date = request.args.get("date", "").strip()
-
-    if not source or not destination or not travel_date:
-        return jsonify({
-            "error": "Source, destination and date are required"
-        }), 400
-
-    try:
-        date.fromisoformat(travel_date)
-
-        result = db.session.execute(
-            text("""select j.journey_id,j.bus_id,b.bus_no,r.source,r.destination,j.dept_time,j.arrival_time
-                from journeys j join buses b on b.bus_id = j.bus_id join routes r on r.route_id = j.route_id
-                where lower(r.source) = lower(:source) and lower(r.destination) = lower(:destination) and j.dept_time >= cast(:travel_date as date) and j.dept_time < cast(:travel_date as date) + interval '1 day'
-                and j.status = 'SCHEDULED' order by j.dept_time
-            """),
-            {
-                "source": source,
-                "destination": destination,
-                "travel_date": travel_date
-            }
-        ).fetchall()
-
-        journeys = [
-            {
-                "journey_id": row.journey_id,
-                "bus_id": row.bus_id,
-                "bus_no": row.bus_no,
-                "source": row.source,
-                "destination": row.destination,
-                "departure": row.dept_time.isoformat(),
-                "arrival": row.arrival_time.isoformat()
-            }
-            for row in result
-        ]
-
-        return jsonify({
-            "travel_date": travel_date,
-            "total_journeys": len(journeys),
-            "journeys": journeys
-        }), 200
-
-    except ValueError:
-        return jsonify({
-            "error": "Date must be in YYYY-MM-DD format"
-        }), 400
-
-    except Exception:
-        db.session.rollback()
-        app.logger.exception("Journey search failed")
-        return jsonify({
-            "error": "Could not search journeys"
-        }), 500
 
 
 @app.route("/api/bookings", methods=["POST"])
@@ -584,7 +839,6 @@ def confirm_booking():
                 {"expired_ids": expired_ids}
             )
             db.session.commit()
-
             return jsonify({
                 "error": "One or more holds have expired. Please select seats again.",
                 "expired_hold_ids": expired_ids
@@ -661,14 +915,29 @@ def confirm_booking():
             {"hold_ids": hold_ids}
         )
 
+        allocation_result = check_allocate_buses(journey_id)
+
         db.session.commit()
+        log_activity(
+            event="BOOKING_CONFIRMED",
+            user_id=user_id,
+            details={
+                "journey_id": journey_id,
+                "total_seats": len(bookings),
+                "booking_ids": [
+                    booking["booking_id"]
+                    for booking in bookings
+                ]
+            }
+        )
 
         return jsonify({
             "message": "Booking confirmed successfully",
             "user_id": user_id,
             "journey_id": journey_id,
             "total_seats": len(bookings),
-            "bookings": bookings
+            "bookings": bookings,
+            "allocation":allocation_result
         }), 201
 
     except Exception:
@@ -746,7 +1015,15 @@ def cancel_booking(booking_id):
         )
 
         db.session.commit()
-
+        log_activity(
+            event="BOOKING_CANCELLED",
+            user_id=user_id,
+            details={
+                "booking_id": booking_id,
+                "journey_id": booking.journey_id,
+                "seat_id": booking.seat_id
+            }
+        )
         return jsonify({
             "message": "Ticket cancelled successfully",
             "booking_id": booking_id,
@@ -870,7 +1147,13 @@ def register_visitor():
         ).first()
 
         db.session.commit()
-
+        log_activity(
+            event="VISITOR_REGISTERED",
+            details={
+                "visitor_id": result.visitor_id,
+                "session_id": result.session_id
+            }
+        )
         return jsonify({
             "message": "Visitor session registered successfully",
             "visitor_id": result.visitor_id,
@@ -913,6 +1196,56 @@ def get_visitor_count():
             "error": "Could not retrieve visitor count"
         }), 500
 
+@app.route("/api/admin/allocations", methods=["GET"])
+def get_allocation_history():
+    try:
+        result = db.session.execute(
+            text("""
+                select
+                    a.allocation_id,
+                    a.travel_date,
+                    a.batch_number,
+                    a.trigger_journey_id,
+                    a.route_id,
+                    r.source,
+                    r.destination,
+                    a.buses_added,
+                    a.load_factor_before,
+                    a.created_at
+                from daily_bus_allocations a
+                join routes r
+                    on r.route_id = a.route_id
+                order by a.created_at desc
+            """)
+        ).fetchall()
+
+        allocations = [
+            {
+                "allocation_id": row.allocation_id,
+                "travel_date": str(row.travel_date),
+                "batch_number": row.batch_number,
+                "trigger_journey_id": row.trigger_journey_id,
+                "route_id": row.route_id,
+                "source": row.source,
+                "destination": row.destination,
+                "buses_added": row.buses_added,
+                "load_factor_before": float(row.load_factor_before),
+                "created_at": row.created_at.isoformat()
+            }
+            for row in result
+        ]
+
+        return jsonify({
+            "total_allocations": len(allocations),
+            "allocations": allocations
+        }), 200
+
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Allocation history retrieval failed")
+        return jsonify({
+            "error": "Could not retrieve allocation history"
+        }), 500
 
 if __name__ == '__main__':
     app.run(debug=True)

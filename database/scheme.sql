@@ -294,6 +294,25 @@ create table activity_logs(
         references users(user_id)
 );
 
+create table daily_bus_allocations (
+    allocation_id bigint generated always as identity primary key,
+    travel_date date not null,
+    batch_number integer not null,
+    trigger_journey_id bigint not null references journeys(journey_id),
+    route_id bigint not null references routes(route_id),
+    buses_added integer not null,
+    load_factor_before numeric(5,4) not null,
+    created_at timestamptz not null default current_timestamp,
+
+    constraint uq_daily_allocation_batch
+        unique (travel_date, batch_number),
+
+    constraint chk_buses_added
+        check (buses_added > 0),
+
+    constraint chk_allocation_load_factor
+        check (load_factor_before >= 0 and load_factor_before <= 1)
+);
 
 -- =========================================
 -- INITIAL SYSTEM CONFIGURATION
