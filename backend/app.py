@@ -460,6 +460,13 @@ def get_seats(journey_id):
                 "status": row.availability_status
             }for row in result
         ]
+        log_activity(
+            event="SEAT_AVAILABILITY_VIEWED",
+            details={
+                "journey_id": journey_id,
+                "total_seats": len(seats)
+            }
+        )
         return jsonify({
             "journey_id": journey_id,
             "total_seats": len(seats),
@@ -666,6 +673,17 @@ def create_seat_hold():
 
         if held_seats:
             db.session.rollback()
+            log_activity(
+                event="SEAT_HOLD_FAILED",
+                user_id=user_id,
+                details={
+                    "journey_id": journey_id,
+                    "seat_ids": seat_ids,
+                    "reason": "Seat already held or booked",
+                    "client_type": "booking_client"
+                },
+                status="FAILED"
+            )
             return jsonify({
                 "error": "Some seats are currently held",
                 "seat_ids": held_seats
@@ -1089,6 +1107,13 @@ def get_user_bookings(user_id):
                 )
             })
 
+        log_activity(
+            event="BOOKING_HISTORY_VIEWED",
+            user_id=user_id,
+            details={
+                "total_bookings": len(bookings)
+            }
+        )
         return jsonify({
             "user_id": user_id,
             "total_bookings": len(bookings),

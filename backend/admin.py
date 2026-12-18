@@ -2,7 +2,7 @@ from flask import Blueprint, request, jsonify, session
 from functools import wraps
 from werkzeug.security import check_password_hash
 from sqlalchemy import text
-
+from backend.activity_logger import log_activity
 from .database import db
 
 admin_bp = Blueprint("admin", __name__)
@@ -95,6 +95,14 @@ def admin_login():
         session["admin_id"] = admin.admin_id
         session["admin_name"] = admin.admin_name
 
+        log_activity(
+            event="ADMIN_LOGIN",
+            user_id=admin.admin_id,
+            details={
+                "admin_name": admin.admin_name
+            }
+        )
+
         return jsonify({
             "message": "Admin login successful",
             "admin_id": admin.admin_id,
@@ -115,10 +123,16 @@ def admin_login():
 @admin_bp.route("/api/admin/logout", methods=["POST"])
 @admin_required
 def admin_logout():
-
+    admin_id = session.get("admin_id")
     session.pop("admin_id", None)
     session.pop("admin_name", None)
-
+    log_activity(
+        event="ADMIN_LOGOUT",
+        user_id=admin_id,
+        details={
+            "message": "Admin logged out"
+        }
+    )
     return jsonify({
         "message": "Admin logged out successfully"
     }), 200
@@ -768,6 +782,18 @@ def merge_journeys():
 
         # Commit all booking transfers and status changes.
         db.session.commit()
+
+        log_activity(
+            event="ADMIN_JOURNEY_MERGED",
+            user_id=admin_id,
+            details={
+                "operation_id": operation_id,
+                "source_journey_id": source_id,
+                "target_journey_id": target_id,
+                "transferred_bookings": len(transfer_history),
+                "deactivated_bus": deactivated_bus
+            }
+        )
 
         return jsonify({
             "message": "Journeys merged successfully",
