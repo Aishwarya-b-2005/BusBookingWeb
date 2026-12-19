@@ -90,6 +90,7 @@ def customer_login():
     if not email or not isinstance(password, str) or not password:
         return jsonify({"error": "Email and password are required"}), 400
 
+
     user = db.session.execute(
         text("""select user_id, user_name, email, pwd_hash, acc_status
                 from users where lower(email) = lower(:email)"""),
