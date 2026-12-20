@@ -1061,10 +1061,7 @@ def register_visitor_once():
         response_data(response)
         st.session_state["visitor_registered"] = True
 
-    except requests.RequestException as error:
-        st.warning(f"Visitor registration failed: {error}")
-
-    except RuntimeError as error:
+    except (requests.RequestException,RuntimeError) as error:
         st.warning(f"Visitor registration failed: {error}")
 
 register_visitor_once()
@@ -1099,7 +1096,7 @@ st.markdown(
 
 # -------------------------- SEAT MAP HELPERS --------------------------
 
-MAX_SEATS_PER_BOOKING = 6   # UI limit only; the backend allows up to 40
+MAX_SEATS_PER_BOOKING = 40   # UI limit only; the backend allows up to 40
 SEATS_PER_ROW = 4           # 2 + aisle + 2 layout
 
 st.markdown(
