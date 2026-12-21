@@ -10,10 +10,20 @@ from collections import Counter
 BASE_URL = "http://127.0.0.1:5000"
 
 JOURNEY_ID = 2
-USER_IDS = [1, 2]
 NUMBER_OF_CLIENTS = 20
 
-# Change these to a route and date present in your database.
+# Replace with your registered customer credentials.
+USER_CREDENTIALS = [
+    {
+        "email": "customer1@example.com",
+        "password": "customer1_password"
+    },
+    {
+        "email": "customer2@example.com",
+        "password": "customer2_password"
+    }
+]
+
 SEARCH_PARAMS = {
     "source": "Chennai",
     "destination": "Coimbatore",
@@ -26,10 +36,26 @@ ARCHIVE_FILE = (
     / "archive.log"
 )
 
+def login_customer(session, client_id):
 
-# -----------------------------------------
-# GET AVAILABLE SEATS
-# -----------------------------------------
+    credentials = USER_CREDENTIALS[
+        client_id % len(USER_CREDENTIALS)
+    ]
+
+    response = session.post(
+        f"{BASE_URL}/api/auth/login",
+        json=credentials,
+        timeout=15
+    )
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Login failed: HTTP {response.status_code} - "
+            f"{response.text}"
+        )
+
+    return True
+
 
 def get_available_seats():
 
@@ -55,11 +81,6 @@ def get_available_seats():
 
     return available[:4]
 
-
-# -----------------------------------------
-# DIFFERENT CLIENT ACTIVITIES
-# -----------------------------------------
-
 def search_journey(client_id):
 
     response = requests.get(
@@ -80,24 +101,30 @@ def view_seats(client_id):
 
     return response.status_code
 
-
 def hold_seat(client_id, seat_id):
 
-    user_id = USER_IDS[client_id % len(USER_IDS)]
+    session = requests.Session()
 
-    payload = {
-        "journey_id": JOURNEY_ID,
-        "seat_id": [seat_id],
-        "user_id": user_id
-    }
+    try:
 
-    response = requests.post(
-        f"{BASE_URL}/api/seat-holds",
-        json=payload,
-        timeout=15
-    )
+        # Login before creating the seat hold.
+        login_customer(session, client_id)
 
-    return response.status_code
+        payload = {
+            "journey_id": JOURNEY_ID,
+            "seat_id": [seat_id]
+        }
+
+        response = session.post(
+            f"{BASE_URL}/api/seat-holds",
+            json=payload,
+            timeout=15
+        )
+
+        return response.status_code
+
+    finally:
+        session.close()
 
 
 def register_visitor(client_id):
@@ -114,22 +141,34 @@ def register_visitor(client_id):
 
     return response.status_code
 
-
 def view_booking_history(client_id):
 
-    user_id = USER_IDS[client_id % len(USER_IDS)]
+    session = requests.Session()
 
-    response = requests.get(
-        f"{BASE_URL}/api/users/{user_id}/bookings",
-        timeout=15
-    )
+    try:
 
-    return response.status_code
+        # Login before accessing customer booking history.
+        login_customer(session, client_id)
+
+        # Use the customer ID from the selected account.
+        user_id = get_customer_id(client_id)
+
+        response = session.get(
+            f"{BASE_URL}/api/users/{user_id}/bookings",
+            timeout=15
+        )
+
+        return response.status_code
+
+    finally:
+        session.close()
 
 
-# -----------------------------------------
-# CLIENT EXECUTION
-# -----------------------------------------
+def get_customer_id(client_id):
+
+    USER_IDS = [3, 4]
+
+    return USER_IDS[client_id % len(USER_IDS)]
 
 def run_client(client_id, operation, argument=None):
 
@@ -138,21 +177,27 @@ def run_client(client_id, operation, argument=None):
     try:
 
         if operation == "SEARCH":
+
             status = search_journey(client_id)
 
         elif operation == "VIEW_SEATS":
+
             status = view_seats(client_id)
 
         elif operation == "HOLD_SEAT":
+
             status = hold_seat(client_id, argument)
 
         elif operation == "VISITOR":
+
             status = register_visitor(client_id)
 
         elif operation == "HISTORY":
+
             status = view_booking_history(client_id)
 
         else:
+
             raise ValueError("Unknown operation")
 
         elapsed = time.perf_counter() - start
@@ -169,7 +214,10 @@ def run_client(client_id, operation, argument=None):
             "time": round(elapsed, 4)
         }
 
-    except requests.RequestException as error:
+    except (
+        requests.RequestException,
+        RuntimeError
+    ) as error:
 
         return {
             "client": client_id,
@@ -179,14 +227,10 @@ def run_client(client_id, operation, argument=None):
             "message": str(error)
         }
 
-
-# -----------------------------------------
-# ARCHIVE ANALYSIS
-# -----------------------------------------
-
 def analyse_archive(initial_size):
 
     if not ARCHIVE_FILE.exists():
+
         print("Archive file not found.")
         return
 
@@ -214,32 +258,31 @@ def analyse_archive(initial_size):
         for entry in entries
     )
 
+    print("\nEvent distribution:")
+
     for event, count in event_counts.items():
+
         print(event, ":", count)
 
     thread_ids = {
         entry.get("thread_id")
         for entry in entries
+        if entry.get("thread_id") is not None
     }
 
     process_ids = {
         entry.get("process_id")
         for entry in entries
+        if entry.get("process_id") is not None
     }
 
     print("\nUnique thread IDs:", len(thread_ids))
     print("Unique process IDs:", len(process_ids))
 
-
-# -----------------------------------------
-# MAIN EXPERIMENT
-# -----------------------------------------
-
 def main():
 
     print("BUSFLOW MIXED CONCURRENCY EXPERIMENT")
 
-    # Fetch seats before taking archive snapshot.
     available_seats = get_available_seats()
 
     ARCHIVE_FILE.parent.mkdir(
@@ -255,25 +298,40 @@ def main():
 
     tasks = []
 
-    # Threads 1-4: Search journeys
+    # Clients 1-4: Search journeys
     for i in range(4):
-        tasks.append((i + 1, "SEARCH", None))
 
-    # Threads 5-8: View seats
+        tasks.append(
+            (i + 1, "SEARCH", None)
+        )
+
+    # Clients 5-8: View seats
     for i in range(4):
-        tasks.append((i + 5, "VIEW_SEATS", None))
 
-    # Threads 9-12: Hold different seats
+        tasks.append(
+            (i + 5, "VIEW_SEATS", None)
+        )
+
+    # Clients 9-12: Hold different seats
     for i, seat_id in enumerate(available_seats):
-        tasks.append((i + 9, "HOLD_SEAT", seat_id))
 
-    # Threads 13-16: Register visitors
-    for i in range(4):
-        tasks.append((i + 13, "VISITOR", None))
+        tasks.append(
+            (i + 9, "HOLD_SEAT", seat_id)
+        )
 
-    # Threads 17-20: View booking history
+    # Clients 13-16: Register visitors
     for i in range(4):
-        tasks.append((i + 17, "HISTORY", None))
+
+        tasks.append(
+            (i + 13, "VISITOR", None)
+        )
+
+    # Clients 17-20: View booking history
+    for i in range(4):
+
+        tasks.append(
+            (i + 17, "HISTORY", None)
+        )
 
     print("\nStarting 20 concurrent clients...\n")
 
@@ -296,6 +354,7 @@ def main():
         for future in as_completed(futures):
 
             result = future.result()
+
             results.append(result)
 
             print(
@@ -311,7 +370,12 @@ def main():
 
     print("Total clients:", len(tasks))
     print("Completed requests:", len(results))
-    print("Execution time:", round(elapsed, 4), "seconds")
+
+    print(
+        "Execution time:",
+        round(elapsed, 4),
+        "seconds"
+    )
 
     print("\nOperation distribution:")
 
@@ -333,4 +397,5 @@ def main():
 
 
 if __name__ == "__main__":
+
     main()
