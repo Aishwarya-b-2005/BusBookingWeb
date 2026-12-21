@@ -1,11 +1,4 @@
-"""Customer authentication for BusFlow.
-
-Customer identity is stored in Flask's signed session cookie. Customer API
-routes should use @customer_required and read g.current_user_id; never trust a
-user_id supplied by the browser.
-"""
 from functools import wraps
-
 from flask import Blueprint, g, jsonify, request, session
 from sqlalchemy import text
 from werkzeug.security import check_password_hash, generate_password_hash
