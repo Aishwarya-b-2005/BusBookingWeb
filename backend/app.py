@@ -1222,57 +1222,6 @@ def get_visitor_count():
             "error": "Could not retrieve visitor count"
         }), 500
 
-@app.route("/api/admin/allocations", methods=["GET"])
-@admin_required
-def get_allocation_history():
-    try:
-        result = db.session.execute(
-            text("""
-                select
-                    a.allocation_id,
-                    a.travel_date,
-                    a.batch_number,
-                    a.trigger_journey_id,
-                    a.route_id,
-                    r.source,
-                    r.destination,
-                    a.buses_added,
-                    a.load_factor_before,
-                    a.created_at
-                from daily_bus_allocations a
-                join routes r
-                    on r.route_id = a.route_id
-                order by a.created_at desc
-            """)
-        ).fetchall()
-
-        allocations = [
-            {
-                "allocation_id": row.allocation_id,
-                "travel_date": str(row.travel_date),
-                "batch_number": row.batch_number,
-                "trigger_journey_id": row.trigger_journey_id,
-                "route_id": row.route_id,
-                "source": row.source,
-                "destination": row.destination,
-                "buses_added": row.buses_added,
-                "load_factor_before": float(row.load_factor_before),
-                "created_at": row.created_at.isoformat()
-            }
-            for row in result
-        ]
-
-        return jsonify({
-            "total_allocations": len(allocations),
-            "allocations": allocations
-        }), 200
-
-    except Exception:
-        db.session.rollback()
-        app.logger.exception("Allocation history retrieval failed")
-        return jsonify({
-            "error": "Could not retrieve allocation history"
-        }), 500
 
 if __name__ == '__main__':
     app.run(debug=True)
