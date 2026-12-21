@@ -50,7 +50,7 @@ def log_activity(
             with open(ARCHIVE_FILE, "a", encoding="utf-8") as file:
 
                 file.write(
-                    json.dumps(log_entry) + "\n"
+                    json.dumps(log_entry, default=json_serializer) + "\n"
                 )
 
                 file.flush()
@@ -58,3 +58,11 @@ def log_activity(
     except OSError as error:
 
         print("Archive logging failed:", error)
+
+def json_serializer(value):
+    if isinstance(value, (datetime,)):
+        return value.isoformat()
+
+    raise TypeError(
+        f"Object of type {type(value).__name__} is not JSON serializable"
+    )
