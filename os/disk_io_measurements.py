@@ -7,7 +7,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 BASE_URL = "http://127.0.0.1:5000"
-JOURNEY_ID = 2
+JOURNEY_ID = 11
 CLIENT_COUNT = 20
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

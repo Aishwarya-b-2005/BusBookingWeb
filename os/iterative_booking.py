@@ -12,12 +12,12 @@ NUMBER_OF_CLIENTS = 20
 # Replace these with your two registered customer accounts.
 USER_CREDENTIALS = [
     {
-        "email": "customer1@example.com",
-        "password": "customer1_password"
+        "email": "testcust1@gmail.com",
+        "password": "test@123"
     },
     {
-        "email": "customer2@example.com",
-        "password": "customer2_password"
+        "email": "testcust2@gmail.com",
+        "password": "test2@123"
     }
 ]
 

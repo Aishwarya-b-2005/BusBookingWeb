@@ -9,7 +9,7 @@ from collections import Counter
 
 BASE_URL = "http://127.0.0.1:5000"
 
-JOURNEY_ID = 2
+JOURNEY_ID = 2 #use 11
 NUMBER_OF_CLIENTS = 20
 
 # Replace with your registered customer credentials.
