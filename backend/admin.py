@@ -4,6 +4,7 @@ from werkzeug.security import check_password_hash
 from sqlalchemy import text
 from backend.activity_logger import log_activity
 from .database import db
+import time
 
 admin_bp = Blueprint("admin", __name__)
 
@@ -562,6 +563,7 @@ def merge_journeys():
 
         # Commit so customers can see the alteration status.
         db.session.commit()
+        time.sleep(8)   
 
     except ValueError as error:
 

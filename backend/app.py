@@ -587,9 +587,40 @@ def create_seat_hold():
         if not journey:
             return jsonify({"error":"journey not found"}),404
 
+        # if journey.status != "SCHEDULED":
+        #     return jsonify({"error": "Journey is not available for booking",
+        #         "status": journey.status
+        #     }), 409
+        # Check whether the journey is currently being modified.
+        if journey.status == "ALTERATION_IN_PROGRESS":
+            db.session.rollback()
+
+            return jsonify({
+                "status": "ALTERATION_IN_PROGRESS",
+                "error": "Bus alteration in process",
+                "message": "The admin is currently merging this journey. Please wait and try again."
+            }), 409
+
+
+        # Check whether this journey has already been merged.
+        if journey.status == "MERGED":
+            db.session.rollback()
+
+            return jsonify({
+                "status": "MERGED",
+                "error": "This journey has been merged",
+                "message": "Please search again and select the updated journey."
+            }), 409
+
+
+        # Handle other unavailable journey statuses.
         if journey.status != "SCHEDULED":
-            return jsonify({"error": "Journey is not available for booking",
-                "status": journey.status
+            db.session.rollback()
+
+            return jsonify({
+                "status": journey.status,
+                "error": "Journey is not available for booking",
+                "message": "This journey is currently unavailable."
             }), 409
 
         user = db.session.execute(text("""
