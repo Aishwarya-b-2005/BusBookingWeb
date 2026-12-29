@@ -924,13 +924,19 @@ elif page == "Admin Dashboard":
                                  "arrival_time": arrival_dt.isoformat()},
                                 admin=True,
                             ))
+                            st.write("Payload being sent:", {
+                                "bus_id": int(bus_options[selected_bus_label]["bus_id"]),
+                                "route_id": int(route_options[selected_route_label]["route_id"]),
+                                "dept_time": departure_dt.isoformat(),
+                                "arrival_time": arrival_dt.isoformat()
+                            })
                             st.success(scheduled.get("message", "Journey scheduled."))
                             st.json(scheduled)
                             st.rerun()
                         except Exception as error:
                             show_api_error(error)
         except Exception as error:
-            show_api_error(error)
+            st.error(f"Error: {str(error)}")
 
         st.divider()
 
@@ -959,10 +965,6 @@ elif page == "Admin Dashboard":
                 m1.metric("Scheduled journeys", len(journeys))
                 m2.metric("Average journey load", f"{avg_load:.1f}%")
 
-                st.caption(
-                    "The backend validates whether a source journey is below "
-                    "20% occupancy before allowing a merge."
-                )
             else:
                 st.info("No scheduled journeys found.")
 
@@ -1029,6 +1031,10 @@ elif page == "Admin Dashboard":
             else:
                 st.info("At least two scheduled journeys are required.")
 
+        st.caption(
+            "The backend validates whether a source journey is below "
+            "20% occupancy before allowing a merge."
+        )
         st.divider()
 
         # Operation history

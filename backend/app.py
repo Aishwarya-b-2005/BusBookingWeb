@@ -352,7 +352,7 @@ def create_journey():
                     where bus_id = :bus_id
                     and status in ('SCHEDULED', 'ALTERATION_IN_PROGRESS')
                     and dept_time < :arrival_time
-                    and arrival_time > :dept_time
+                    or arrival_time > :dept_time
                 """),
                 {
                     "bus_id": bus_id,
@@ -361,7 +361,7 @@ def create_journey():
                 }
             ).first()
         if overlapping_journey:
-            return jsonify({"error: this bus already has a journey at this time"}),409
+            return jsonify({"error": "this bus already has a journey at this time"}),409
 
         result = db.session.execute(text('''
             insert into journeys(bus_id,route_id,dept_time,arrival_time) values(:bus_id,:route_id,:dept_time,:arrival_time)
@@ -587,11 +587,6 @@ def create_seat_hold():
         if not journey:
             return jsonify({"error":"journey not found"}),404
 
-        # if journey.status != "SCHEDULED":
-        #     return jsonify({"error": "Journey is not available for booking",
-        #         "status": journey.status
-        #     }), 409
-        # Check whether the journey is currently being modified.
         if journey.status == "ALTERATION_IN_PROGRESS":
             db.session.rollback()
 

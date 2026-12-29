@@ -258,7 +258,7 @@ def get_journey_occupancy():
                     on r.route_id = j.route_id
 
                 where j.status = 'SCHEDULED'
-                order by j.dept_time, j.journey_id
+                order by j.dept_time desc, j.journey_id 
             """)
         ).fetchall()
 
@@ -648,118 +648,42 @@ def merge_journeys():
             }
         ).fetchall()
 
-        # target_seats = db.session.execute(
-        #     text("""
-        #         select s.seat_id
-        #         from seats s
-
-        #         where s.bus_id = :target_bus_id
-        #           and s.seat_status = 'ACTIVE'
-
-        #           and not exists (
-        #               select 1
-        #               from bookings b
-        #               where b.journey_id = :target_id
-        #                 and b.seat_id = s.seat_id
-        #                 and b.booking_status = 'CONFIRMED'
-        #           )
-
-        #           and not exists (
-        #               select 1
-        #               from seat_holds h
-        #               where h.journey_id = :target_id
-        #                 and h.seat_id = s.seat_id
-        #                 and h.hold_status = 'ACTIVE'
-        #                 and h.expire_at > current_timestamp
-        #           )
-
-        #         order by s.seat_id
-        #         for update of s
-        #     """),
-        #     {
-        #         "target_bus_id": target.bus_id,
-        #         "target_id": target_id
-        #     }
-        # ).fetchall()
-
-        # if len(target_seats) < len(source_bookings):
-        #     raise Exception(
-        #         "Target journey does not have enough available seats"
-        #     )
-
-        # transfer_history = []
-
-        # for index, booking in enumerate(source_bookings):
-
-        #     new_seat_id = target_seats[index].seat_id
-
-        #     db.session.execute(
-        #         text("""
-        #             update bookings
-        #             set
-        #                 journey_id = :target_id,
-        #                 bus_id = :target_bus_id,
-        #                 seat_id = :new_seat_id
-        #             where booking_id = :booking_id
-        #               and booking_status = 'CONFIRMED'
-        #         """),
-        #         {
-        #             "target_id": target_id,
-        #             "target_bus_id": target.bus_id,
-        #             "new_seat_id": new_seat_id,
-        #             "booking_id": booking.booking_id
-        #         }
-        #     )
-
-        #     transfer_history.append({
-        #         "booking_id": booking.booking_id,
-        #         "user_id": booking.user_id,
-        #         "old_journey_id": source_id,
-        #         "old_bus_id": booking.bus_id,
-        #         "old_seat_id": booking.seat_id,
-        #         "new_journey_id": target_id,
-        #         "new_bus_id": target.bus_id,
-        #         "new_seat_id": new_seat_id
-        #     })
-
-                         
         collision = db.session.execute(
             text("""
                 SELECT
-                    source_seat.seat_number,
-                    source_booking.booking_id AS source_booking_id,
-                    target_booking.booking_id AS target_booking_id
-                FROM bookings source_booking
-
-                JOIN seats source_seat
-                    ON source_seat.seat_id = source_booking.seat_id
-
-                JOIN bookings target_booking
-                    ON target_booking.journey_id = :target_id
-                AND target_booking.booking_status = 'CONFIRMED'
-
-                JOIN seats target_seat
-                    ON target_seat.seat_id = target_booking.seat_id
-
-                WHERE source_booking.journey_id = :source_id
-                AND source_booking.booking_status = 'CONFIRMED'
-                AND source_seat.seat_number = target_seat.seat_number
-
-                LIMIT 1
+                    ss.seat_number,
+                    sb.booking_id AS source_booking_id,
+                    tb.booking_id AS target_booking_id
+                FROM bookings sb
+                JOIN seats ss
+                    ON ss.seat_id = sb.seat_id
+                JOIN bookings tb
+                    ON tb.journey_id = :target_id
+                AND tb.booking_status = 'CONFIRMED'
+                JOIN seats ts
+                    ON ts.seat_id = tb.seat_id
+                WHERE sb.journey_id = :source_id
+                AND sb.booking_status = 'CONFIRMED'
+                AND TRIM(ss.seat_number::text) =
+                    TRIM(ts.seat_number::text)
+                
             """),
             {
                 "source_id": source_id,
                 "target_id": target_id
             }
-        ).first()
+        ).fetchall()
 
         if collision:
-            raise Exception(
-                f"Seat collision detected! "
-                f"Seat number {collision.seat_number} is already occupied "
-                f"in the destination journey. "
-                f"Source booking: {collision.source_booking_id}, "
-                f"Target booking: {collision.target_booking_id}"
+            collision_details = "; ".join(
+                f"Seat {row.seat_number} "
+                f"(Source booking: {row.source_booking_id}, "
+                f"Target booking: {row.target_booking_id})"
+                for row in collision
+            )
+
+            raise ValueError(
+                f"Merge rejected! Seat collisions detected: {collision_details}"
             )
 
         transfer_history = []
@@ -1028,7 +952,7 @@ def merge_journeys():
             }), 500
 
         return jsonify({
-            "error": "Journey merge failed",
+            "error": "Journey merge failed as seats collide",
             "reason": str(error),
             "operation_id": operation_id
         }), 500
