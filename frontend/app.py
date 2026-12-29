@@ -100,6 +100,107 @@ def register_visitor_once():
 
 register_visitor_once()
 
+@st.fragment(run_every="1s")
+def system_monitor_dashboard():
+    st.subheader("LIVE SYSTEM MONITER")
+    
+    if "monitor_history" in st.session_state:
+        del st.session_state.monitor_history
+
+    st.session_state.monitor_history = []
+
+    try:
+        response = api_get(
+            "/api/admin/system-moniter",
+            admin=True
+        )
+        data = response_data(response)
+        # Extract monitoring values
+        cpu_usage = data["cpu_usage"]
+        ram_mb = data["ram_mb"]
+        timestamp = data["timestamp"]
+
+        # Store current readings
+        st.session_state.monitor_history.append({
+            "Time": timestamp,
+            "CPU Usage": cpu_usage,
+            "RAM Usage": ram_mb
+        })
+
+        st.write("Number of readings:", len(st.session_state.monitor_history))
+        st.write("Monitoring history:", st.session_state.monitor_history)
+        # Keep only the latest 60 readings
+        st.session_state.monitor_history = (
+            st.session_state.monitor_history[-60:]
+        )
+        col1, col2, col3 = st.columns(3)
+        col1.metric(
+            "CPU Usage",
+            f"{data['cpu_usage']}%"
+        )
+        col2.metric(
+            "Physical Memory (RAM)",
+            f"{data['ram_mb']} MB"
+        )
+        col3.metric(
+            "Virtual Memory",
+            f"{data['virtual_memory_mb']} MB"
+        )
+        col4, col5, col6 = st.columns(3)
+        col4.metric(
+            "System CPU Idle",
+            f"{data['system_cpu_idle']}%"
+        )
+        col5.metric(
+            "System RAM Usage",
+            f"{data['system_ram_percent']}%"
+        )
+        col6.metric(
+            "Flask Process ID",
+            data['process_id']
+        )
+        col7, col8, col9,col10 = st.columns(4)
+        col7.metric("Active threads",data['active_threads'])
+        col8.metric("Active processes",data['active_processes'])
+        col9.metric("Disk Reads",data['disk_read_bytes'])
+        col10.metric("Disk Writes",data['disk_write_bytes'])
+
+        '''history_df = pd.DataFrame(
+            st.session_state.monitor_history,
+            columns=["Time", "CPU Usage", "RAM Usage"]
+        )
+
+        if not history_df.empty:
+            st.divider()
+            st.subheader("CPU Usage Over Time")
+
+            cpu_chart_data = history_df.set_index("Time")[["CPU Usage"]]
+
+            st.line_chart(
+                cpu_chart_data,
+                y_label="CPU Usage (%)"
+            )
+
+            # RAM graph
+            st.divider()
+            st.subheader("Physical RAM Usage Over Time")
+
+            ram_chart_data = history_df.set_index("Time")[["RAM Usage"]]
+
+            st.line_chart(
+                ram_chart_data,
+                y_label="Memory Usage (MB)"
+            )
+
+        else:
+            st.info("Collecting monitoring data. Please wait...")
+            '''
+        st.caption(
+            f"Last updated: {data['timestamp']}"
+        )
+    except Exception as error:
+        st.error(f"Monitoring failed: {error}")
+
 
 # -------------------------- STYLE --------------------------
 
@@ -1075,7 +1176,11 @@ elif page == "Admin Dashboard":
         except Exception as error:
             show_api_error(error)
 
-
+        st.divider()
+        st.header("System Performance")
+        system_monitor_dashboard()
+        
+        st.divider()
 # -------------------------- FOOTER --------------------------
 
 st.divider()

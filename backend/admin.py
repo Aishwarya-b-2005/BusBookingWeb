@@ -4,10 +4,12 @@ from werkzeug.security import check_password_hash
 from sqlalchemy import text
 from backend.activity_logger import log_activity
 from .database import db
-import time
+import time,psutil,os
 
 admin_bp = Blueprint("admin", __name__)
 
+flask_process = psutil.Process(os.getpid())
+flask_process.cpu_percent(interval = None)
 
 def admin_required(func):
     @wraps(func)
@@ -1008,3 +1010,50 @@ def get_allocation_history():
         return jsonify({
             "error": "Could not retrieve allocation history"
         }), 500
+
+@admin_bp.route("/api/admin/system-moniter",methods = ["GET"])
+@admin_required
+def system_moniter():
+    try:
+        cpu_usage = flask_process.cpu_percent(interval=None)
+        memory = flask_process.memory_info()
+        ram_mb = memory.rss/(1024*1024)
+        virtual_mb = memory.vms/(1024*1024)
+        cpu_times = psutil.cpu_times_percent(interval=None)
+        idle_percentage = cpu_times.idle
+        system_memory = psutil.virtual_memory()
+        active_threads = flask_process.num_threads()
+        active_processes = 1+ len(flask_process.children(recursive=True))
+        disk_stats = psutil.disk_io_counters()
+
+        disk_read_bytes = flask_process.io_counters().read_bytes
+        disk_write_bytes = flask_process.io_counters().write_bytes
+        network_stats = psutil.net_io_counters()
+
+        network_sent_bytes = network_stats.bytes_sent if network_stats else 0
+        network_received_bytes = network_stats.bytes_recv if network_stats else 0
+
+        return jsonify({
+            "process_id": flask_process.pid,
+            "cpu_usage": round(cpu_usage, 2),
+            "ram_mb": round(ram_mb, 2),
+            "virtual_memory_mb": round(virtual_mb, 2),
+            "system_cpu_idle": round(idle_percentage, 2),
+            "system_ram_percent": round(system_memory.percent, 2),
+            "timestamp": time.strftime("%H:%M:%S"),
+            "active_threads": active_threads,
+            "active_processes": active_processes,
+
+            "disk_read_bytes": disk_read_bytes,
+            "disk_write_bytes": disk_write_bytes,
+
+            "network_sent_bytes": network_sent_bytes,
+            "network_received_bytes": network_received_bytes,
+
+        }), 200
+
+    except psutil.NoSuchProcess:
+
+        return jsonify({
+            "error": "Flask process not found"
+        }), 404
