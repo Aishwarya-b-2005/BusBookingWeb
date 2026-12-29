@@ -3,3 +3,4 @@ venv/
 __pycache__/
 cookies.txt
 archive/benchmark_*.log
+os/test_customers.csv
