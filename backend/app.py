@@ -6,6 +6,8 @@ from .database import db, get_database_url
 from .admin import admin_bp, admin_required
 from .auth import auth_bp, customer_required
 from backend.activity_logger import log_activity
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 
 app = Flask(__name__)
 from dotenv import load_dotenv
@@ -229,6 +231,37 @@ def check_allocate_buses(journey_id):
         "new_buses": created_buses
     }
     
+def update_completed_journeys():
+    """
+    Mark scheduled journeys as completed once their arrival time has passed.
+    """
+    try:
+        result = db.session.execute(text("""
+            UPDATE journeys
+            SET status = 'COMPLETED'
+            WHERE status = 'SCHEDULED'
+              AND arrival_time <= CURRENT_TIMESTAMP
+            RETURNING journey_id
+        """))
+
+        completed_ids = [row.journey_id for row in result]
+
+        db.session.commit()
+
+        if completed_ids:
+            app.logger.info(
+                "Automatically completed journeys: %s",
+                completed_ids
+            )
+
+    except Exception:
+        db.session.rollback()
+        app.logger.exception(
+            "Failed to update completed journey statuses"
+        )
+
+    finally:
+        db.session.remove()
 
 @app.route("/")
 def home():
@@ -361,7 +394,7 @@ def create_journey():
                 }
             ).first()
         if overlapping_journey:
-            return jsonify({"error": "this bus already has a journey at this time"}),409
+            return jsonify({"error": "  "}),409
 
         result = db.session.execute(text('''
             insert into journeys(bus_id,route_id,dept_time,arrival_time) values(:bus_id,:route_id,:dept_time,:arrival_time)
@@ -501,7 +534,7 @@ def search_journeys():
             text("""select j.journey_id,j.bus_id,b.bus_no,r.source,r.destination,j.dept_time,j.arrival_time
                 from journeys j join buses b on b.bus_id = j.bus_id join routes r on r.route_id = j.route_id
                 where lower(r.source) = lower(:source) and lower(r.destination) = lower(:destination) and j.dept_time >= cast(:travel_date as date) and j.dept_time < cast(:travel_date as date) + interval '1 day'
-                and j.status = 'SCHEDULED' order by j.dept_time
+                and j.dept_time>NOW() and j.status = 'SCHEDULED' order by j.dept_time
             """),
             {
                 "source": source,
@@ -1248,7 +1281,15 @@ def get_visitor_count():
             "error": "Could not retrieve visitor count"
         }), 500
 
+scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
 
-if __name__ == '__main__':
-    app.run(debug=True)
-        
+scheduler.add_job(
+    func=update_completed_journeys,
+    trigger=IntervalTrigger(minutes=1),
+    id="journey_completion_updater",
+    replace_existing=True
+)
+
+if __name__ == "__main__":
+    scheduler.start()
+    app.run(debug=True, use_reloader=False)
