@@ -1,5 +1,5 @@
 import csv
-import os
+import os,datetime
 import queue
 import random
 import threading
@@ -21,9 +21,9 @@ JOURNEY_ID = int(os.getenv("JOURNEY_ID", "2"))
 
 SOURCE = os.getenv("SOURCE", "Chennai")
 
-DESTINATION = os.getenv("DESTINATION", "Vellore")
+DESTINATION = os.getenv("DESTINATION", "bangalore")
 
-TRAVEL_DATE = os.getenv("TRAVEL_DATE", "2026-12-29")
+TRAVEL_DATE = os.getenv("TRAVEL_DATE", datetime.date.today().isoformat())
 
 MAX_SEAT_RETRIES = 3
 
@@ -106,8 +106,10 @@ class BusCustomer(HttpUser):
 
         self.password = self.customer["password"]
 
-        self.booking_attempted = False
+        self.journey_id = None
 
+        self.booking_attempted = False
+        
         # Each Locust user has its own HTTP client and cookies.
         # Login as an independent BusFlow customer.
         with self.client.post(
@@ -150,7 +152,7 @@ class BusCustomer(HttpUser):
             # 1. Fetch current seat availability
 
             with self.client.get(
-                f"/api/journeys/{JOURNEY_ID}/seats",
+                f"/api/journeys/{self.journey_id}/seats",
                 name="/api/journeys/[id]/seats",
                 catch_response=True
             ) as seat_response:
@@ -191,7 +193,7 @@ class BusCustomer(HttpUser):
             with self.client.post(
                 "/api/seat-holds",
                 json={
-                    "journey_id": JOURNEY_ID,
+                    "journey_id": self.journey_id,
                     "seat_id": [chosen_seat]
                 },
                 name="/api/seat-holds",
@@ -252,28 +254,23 @@ class BusCustomer(HttpUser):
 
         return None
 
-    # --------------------------------------------------
-    # CUSTOMER ACTIVITY
-    # --------------------------------------------------
-
     @task
     def browse_and_book(self):
 
-        # Each customer attempts one booking.
-        # Later task executions only browse seats.
+        # --------------------------------------------------
+        # 1. stop AFTER THE FIRST BOOKING ATTEMPT
+        # --------------------------------------------------
 
         if self.booking_attempted:
+            raise StopUser()
 
-            self.client.get(
-                f"/api/journeys/{JOURNEY_ID}/seats",
-                name="/api/journeys/[id]/seats"
-            )
-
-            return
-
+        # Prevent repeated booking attempts.
         self.booking_attempted = True
 
-        # 1. Search journeys
+
+        # --------------------------------------------------
+        # 2. SEARCH JOURNEYS
+        # --------------------------------------------------
 
         with self.client.get(
             "/api/journeys/search",
@@ -289,37 +286,55 @@ class BusCustomer(HttpUser):
             if search_response.status_code != 200:
 
                 search_response.failure(
-                    f"Journey search failed: "
-                    f"HTTP {search_response.status_code}"
+                    f"Journey search failed: HTTP {search_response.status_code}"
                 )
-
+                self.booking_attempted = True
                 return
 
             journeys = search_response.json().get("journeys", [])
 
-            matching_journey = any(
-                int(journey["journey_id"]) == JOURNEY_ID
-                for journey in journeys
-            )
+            if not journeys:
 
-            if not matching_journey:
+                search_response.failure("No journeys found")
 
-                search_response.failure(
-                    "Configured journey not found in search results"
-                )
-
+                self.booking_attempted = True
                 return
+
+            # --------------------------------------------------
+            # 3. SELECT A JOURNEY
+            # --------------------------------------------------
+
+            selected_journey = random.choice(journeys)
+
+            self.journey_id = int(selected_journey["journey_id"])
 
             search_response.success()
 
-        # 2. Pick and hold a random seat
+            print(
+                f"[JOURNEY SELECTED] {self.email} | "
+                f"Journey ID: {self.journey_id}"
+            )
+
+        # Mark the booking attempt after selecting a valid journey.
+        self.booking_attempted = True
+
+        # --------------------------------------------------
+        # 4. HOLD A SEAT
+        # --------------------------------------------------
 
         holds = self.pick_and_hold_seat()
 
         if not holds:
+
+            print(
+                f"[HOLD FAILED] {self.email} | "
+                f"Journey ID: {self.journey_id}"
+            )
             return
 
-        # 3. Confirm booking
+        # --------------------------------------------------
+        # 5. CONFIRM BOOKING
+        # --------------------------------------------------
 
         hold_ids = [
             int(item["hold_id"])
@@ -329,7 +344,7 @@ class BusCustomer(HttpUser):
         with self.client.post(
             "/api/bookings",
             json={
-                "journey_id": JOURNEY_ID,
+                "journey_id": self.journey_id,
                 "hold_ids": hold_ids
             },
             name="/api/bookings",
@@ -341,17 +356,18 @@ class BusCustomer(HttpUser):
                 booking_response.success()
 
                 print(
-                    f"[BOOKING SUCCESS] {self.email}"
+                    f"[BOOKING SUCCESS] {self.email} | "
+                    f"Journey ID: {self.journey_id}"
                 )
 
             else:
 
                 booking_response.failure(
-                    f"Booking failed: "
-                    f"HTTP {booking_response.status_code}"
+                    f"Booking failed: HTTP {booking_response.status_code}"
                 )
 
                 print(
                     f"[BOOKING FAILED] {self.email}: "
                     f"{booking_response.text}"
                 )
+        raise StopUser()
