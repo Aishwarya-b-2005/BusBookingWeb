@@ -268,7 +268,8 @@ def update_completed_journeys():
 def home():
     return jsonify({
         "message": "Welcome to BusFlow API",
-        "status": "running"
+        "status": "running",
+        "instance":os.getenv("INSTANCE_ID","unknown")
     })
 
 @app.route("/api/buses")
