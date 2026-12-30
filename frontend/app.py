@@ -101,6 +101,117 @@ def register_visitor_once():
 register_visitor_once()
 
 @st.fragment(run_every="1s")
+def live_seat_selection(selected):
+    journey_id = selected["journey_id"]
+    seats = load_seats(journey_id,force=True)
+
+    status_counts = {}
+    for seat in seats:
+        status_counts[seat["status"]] = (
+            status_counts.get(seat["status"], 0) + 1
+        )
+
+    metrics = st.columns(4)
+    metrics[0].metric("Total seats", len(seats))
+    metrics[1].metric("Available", status_counts.get("AVAILABLE", 0))
+    metrics[2].metric("Held", status_counts.get("HELD", 0))
+    metrics[3].metric("Booked", status_counts.get("BOOKED", 0))
+
+    sel_key = f"selected_seats_{journey_id}"    
+    seat_label = {s["seat_id"]: s["seat_number"] for s in seats}
+
+    map_col, panel_col = st.columns([1.1, 1], gap="large")
+
+    with map_col:
+        chosen = render_seat_map(seats, journey_id, sel_key)
+
+    with panel_col:
+        st.markdown(
+            """
+            <div class="legend">
+                <span><i class="lg-available"></i>Available</span>
+                <span><i class="lg-selected"></i>Selected</span>
+                <span><i class="lg-held"></i>Held</span>
+                <span><i class="lg-booked"></i>Booked</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if chosen:
+            chips = "".join(
+                f'<span class="chip">{seat_label[i]}</span>'
+                for i in chosen
+            )
+            body = chips
+        else:
+            body = (
+                '<span class="empty-pick">'
+                "Tap a seat on the bus to select it.</span>"
+            )
+        st.markdown(
+            f"""
+            <div class="pick-card">
+                <h4>Your selection ({len(chosen)}/{MAX_SEATS_PER_BOOKING})</h4>
+                <div class="sub">Window seats are the outer columns.</div>
+                {body}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.button(
+            "Hold selected seats for 5 minutes",
+            type="primary",
+            disabled=not chosen,
+        ):
+            try:
+                hold_data = response_data(
+                    api_post(
+                        "/api/seat-holds",
+                        {
+                            "journey_id": int(journey_id),
+                            "seat_id": chosen,
+                        },
+                        customer=True,
+                    )
+                )
+                st.session_state.active_holds = {
+                    "journey_id": journey_id,
+                    "user_id": st.session_state.user_id,
+                    "holds": hold_data.get("holds", []),
+                }
+                st.session_state[sel_key] = []
+                invalidate_seats(journey_id)
+                st.success(hold_data.get("message", "Seats held."))
+                st.rerun()
+            except Exception as error:
+                invalidate_seats(journey_id)   # map may be stale
+                show_api_error(error)
+
+        st.button(
+            "🔄 Refresh seat availability",
+            on_click=invalidate_seats,
+            args=(journey_id,),
+        )
+
+        with st.expander("View seats as a table"):
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Seat": s["seat_number"],
+                            "Type": s.get("seat_type", "Standard"),
+                            "Status": s["status"],
+                        }
+                        for s in sorted(seats, key=seat_sort_key)
+                    ]
+                ),
+                use_container_width=True, # to be present to 100% width of the parent container
+                hide_index=True, #hides default row nos
+            )
+    
+@st.fragment(run_every="1s")
 def system_monitor_dashboard():
     st.subheader("LIVE SYSTEM MONITER")
     
@@ -127,8 +238,8 @@ def system_monitor_dashboard():
             "RAM Usage": ram_mb
         })
 
-        st.write("Number of readings:", len(st.session_state.monitor_history))
-        st.write("Monitoring history:", st.session_state.monitor_history)
+        #st.write("Number of readings:", len(st.session_state.monitor_history))
+        #st.write("Monitoring history:", st.session_state.monitor_history)
         # Keep only the latest 60 readings
         st.session_state.monitor_history = (
             st.session_state.monitor_history[-60:]
@@ -165,36 +276,36 @@ def system_monitor_dashboard():
         col9.metric("Disk Reads",data['disk_read_bytes'])
         col10.metric("Disk Writes",data['disk_write_bytes'])
 
-        '''history_df = pd.DataFrame(
-            st.session_state.monitor_history,
-            columns=["Time", "CPU Usage", "RAM Usage"]
-        )
+        # history_df = pd.DataFrame(
+        #     st.session_state.monitor_history,
+        #     columns=["Time", "CPU Usage", "RAM Usage"]
+        # )
 
-        if not history_df.empty:
-            st.divider()
-            st.subheader("CPU Usage Over Time")
+        # if not history_df.empty:
+        #     st.divider()
+        #     st.subheader("CPU Usage Over Time")
 
-            cpu_chart_data = history_df.set_index("Time")[["CPU Usage"]]
+        #     cpu_chart_data = history_df.set_index("Time")[["CPU Usage"]]
 
-            st.line_chart(
-                cpu_chart_data,
-                y_label="CPU Usage (%)"
-            )
+        #     st.line_chart(
+        #         cpu_chart_data,
+        #         y_label="CPU Usage (%)"
+        #     )
 
-            # RAM graph
-            st.divider()
-            st.subheader("Physical RAM Usage Over Time")
+        #     # RAM graph
+        #     st.divider()
+        #     st.subheader("Physical RAM Usage Over Time")
 
-            ram_chart_data = history_df.set_index("Time")[["RAM Usage"]]
+        #     ram_chart_data = history_df.set_index("Time")[["RAM Usage"]]
 
-            st.line_chart(
-                ram_chart_data,
-                y_label="Memory Usage (MB)"
-            )
+        #     st.line_chart(
+        #         ram_chart_data,
+        #         y_label="Memory Usage (MB)"
+        #     )
 
-        else:
-            st.info("Collecting monitoring data. Please wait...")
-            '''
+        # else:
+        #     st.info("Collecting monitoring data. Please wait...")
+            
         st.caption(
             f"Last updated: {data['timestamp']}"
         )
@@ -393,7 +504,6 @@ def load_seats(journey_id, force=False):
         cache[journey_id] = data.get("seats", [])
 
     return cache[journey_id]
-
 
 def invalidate_seats(journey_id):
     st.session_state.setdefault("seat_cache", {}).pop(journey_id, None)
@@ -633,115 +743,7 @@ elif page == "Search Buses & Book":
         )
 
         try:
-            journey_id = selected["journey_id"]
-            seats = load_seats(journey_id)
-
-            status_counts = {}
-            for seat in seats:
-                status_counts[seat["status"]] = (
-                    status_counts.get(seat["status"], 0) + 1
-                )
-
-            metrics = st.columns(4)
-            metrics[0].metric("Total seats", len(seats))
-            metrics[1].metric("Available", status_counts.get("AVAILABLE", 0))
-            metrics[2].metric("Held", status_counts.get("HELD", 0))
-            metrics[3].metric("Booked", status_counts.get("BOOKED", 0))
-
-            sel_key = f"selected_seats_{journey_id}"    
-            seat_label = {s["seat_id"]: s["seat_number"] for s in seats}
-
-            map_col, panel_col = st.columns([1.1, 1], gap="large")
-
-            with map_col:
-                chosen = render_seat_map(seats, journey_id, sel_key)
-
-            with panel_col:
-                st.markdown(
-                    """
-                    <div class="legend">
-                        <span><i class="lg-available"></i>Available</span>
-                        <span><i class="lg-selected"></i>Selected</span>
-                        <span><i class="lg-held"></i>Held</span>
-                        <span><i class="lg-booked"></i>Booked</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                if chosen:
-                    chips = "".join(
-                        f'<span class="chip">{seat_label[i]}</span>'
-                        for i in chosen
-                    )
-                    body = chips
-                else:
-                    body = (
-                        '<span class="empty-pick">'
-                        "Tap a seat on the bus to select it.</span>"
-                    )
-                st.markdown(
-                    f"""
-                    <div class="pick-card">
-                        <h4>Your selection ({len(chosen)}/{MAX_SEATS_PER_BOOKING})</h4>
-                        <div class="sub">Window seats are the outer columns.</div>
-                        {body}
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                if st.button(
-                    "Hold selected seats for 5 minutes",
-                    type="primary",
-                    disabled=not chosen,
-                ):
-                    try:
-                        hold_data = response_data(
-                            api_post(
-                                "/api/seat-holds",
-                                {
-                                    "journey_id": int(journey_id),
-                                    "seat_id": chosen,
-                                },
-                                customer=True,
-                            )
-                        )
-                        st.session_state.active_holds = {
-                            "journey_id": journey_id,
-                            "user_id": st.session_state.user_id,
-                            "holds": hold_data.get("holds", []),
-                        }
-                        st.session_state[sel_key] = []
-                        invalidate_seats(journey_id)
-                        st.success(hold_data.get("message", "Seats held."))
-                        st.rerun()
-                    except Exception as error:
-                        invalidate_seats(journey_id)   # map may be stale
-                        show_api_error(error)
-
-                st.button(
-                    "🔄 Refresh seat availability",
-                    on_click=invalidate_seats,
-                    args=(journey_id,),
-                )
-
-                with st.expander("View seats as a table"):
-                    st.dataframe(
-                        pd.DataFrame(
-                            [
-                                {
-                                    "Seat": s["seat_number"],
-                                    "Type": s.get("seat_type", "Standard"),
-                                    "Status": s["status"],
-                                }
-                                for s in sorted(seats, key=seat_sort_key)
-                            ]
-                        ),
-                        use_container_width=True, # to be present to 100% width of the parent container
-                        hide_index=True, #hides default row nos
-                    )
-
+            live_seat_selection(selected)
             active_holds = st.session_state.get("active_holds")
             if (
                 active_holds
