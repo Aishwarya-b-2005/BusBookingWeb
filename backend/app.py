@@ -235,33 +235,34 @@ def update_completed_journeys():
     """
     Mark scheduled journeys as completed once their arrival time has passed.
     """
-    try:
-        result = db.session.execute(text("""
-            UPDATE journeys
-            SET status = 'COMPLETED'
-            WHERE status = 'SCHEDULED'
-              AND arrival_time <= CURRENT_TIMESTAMP
-            RETURNING journey_id
-        """))
+    with app.app_context():
+        try:
+            result = db.session.execute(text("""
+                UPDATE journeys
+                SET status = 'COMPLETED'
+                WHERE status = 'SCHEDULED'
+                AND arrival_time <= CURRENT_TIMESTAMP
+                RETURNING journey_id
+            """))
 
-        completed_ids = [row.journey_id for row in result]
+            completed_ids = [row.journey_id for row in result]
 
-        db.session.commit()
+            db.session.commit()
 
-        if completed_ids:
-            app.logger.info(
-                "Automatically completed journeys: %s",
-                completed_ids
+            if completed_ids:
+                app.logger.info(
+                    "Automatically completed journeys: %s",
+                    completed_ids
+                )
+
+        except Exception:
+            db.session.rollback()
+            app.logger.exception(
+                "Failed to update completed journey statuses"
             )
 
-    except Exception:
-        db.session.rollback()
-        app.logger.exception(
-            "Failed to update completed journey statuses"
-        )
-
-    finally:
-        db.session.remove()
+        finally:
+            db.session.remove()
 
 @app.route("/")
 def home():
