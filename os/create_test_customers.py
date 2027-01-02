@@ -1,9 +1,10 @@
 import requests
 import csv
 
-BASE_URL = "http://127.0.0.1:5000"
+BASE_URL = "http://127.0.0.1:8080"
 REGISTER_URL = f"{BASE_URL}/api/auth/register"
 NUMBER_OF_CUSTOMERS = 100
+START = 400
 PASSWORD = "BusFlowTest@2026"
 OUTPUT_FILE = "os/test_customers.csv"
 
@@ -13,7 +14,7 @@ def create_customers():
     with open(OUTPUT_FILE, "w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["email", "password"])
-        for i in range(1, NUMBER_OF_CUSTOMERS + 1):
+        for i in range(START, START+NUMBER_OF_CUSTOMERS + 1):
             email = f"loadtest{i:03d}@example.com"
             payload = {
                 "user_name": f"LoadTestCustomer{i}",
@@ -28,7 +29,7 @@ def create_customers():
                     timeout=10
                 )
 
-                try:
+                try:    
                     result = response.json()
                 except ValueError:
                     result = {"error": response.text}
