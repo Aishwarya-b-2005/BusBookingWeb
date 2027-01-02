@@ -1,36 +1,37 @@
 import csv
-import os,datetime
-import queue
+import os
 import random
+import queue
 import threading
-
 from pathlib import Path
+
 from locust import HttpUser, task, between, events
 from locust.exception import StopUser
 
 
-# --------------------------------------------------
-# CONFIGURATION
-# --------------------------------------------------
+# ==========================================================
+# 1. CONFIGURATION
+# ==========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 CREDENTIALS_FILE = PROJECT_ROOT / "os" / "test_customers.csv"
 
-JOURNEY_ID = int(os.getenv("JOURNEY_ID", "2"))
-
 SOURCE = os.getenv("SOURCE", "Chennai")
-
 DESTINATION = os.getenv("DESTINATION", "bangalore")
 
-TRAVEL_DATE = os.getenv("TRAVEL_DATE", datetime.date.today().isoformat())
+TRAVEL_DATE = os.getenv("TRAVEL_DATE", "2027-01-10")
 
-MAX_SEAT_RETRIES = 3
+MAX_SEAT_RETRIES = int(os.getenv("MAX_SEAT_RETRIES", "5"))
+
+# Number of seconds between actions by each virtual customer.
+MIN_WAIT = float(os.getenv("MIN_WAIT", "1"))
+MAX_WAIT = float(os.getenv("MAX_WAIT", "3"))
 
 
-# --------------------------------------------------
-# CUSTOMER ACCOUNT POOL
-# --------------------------------------------------
+# ==========================================================
+# 2. LOAD CUSTOMER ACCOUNTS
+# ==========================================================
 
 customer_queue = queue.Queue()
 
@@ -40,78 +41,109 @@ if not CREDENTIALS_FILE.exists():
     )
 
 with open(CREDENTIALS_FILE, "r", newline="") as file:
-
     reader = csv.DictReader(file)
 
+    required_columns = {"email", "password"}
+    if not reader.fieldnames or not required_columns.issubset(
+        set(reader.fieldnames)
+    ):
+        raise ValueError(
+            "CSV must contain 'email' and 'password' columns."
+        )
+
     for customer in reader:
-        customer_queue.put(customer)
+        email = customer.get("email", "").strip()
+        password = customer.get("password", "").strip()
+
+        if email and password:
+            customer_queue.put({
+                "email": email,
+                "password": password
+            })
+
+TOTAL_CUSTOMERS = customer_queue.qsize()
+
+if TOTAL_CUSTOMERS == 0:
+    raise ValueError("No valid customer accounts found in CSV.")
+
+print("\n========== BUSFLOW LOAD TEST ==========")
+print(f"Customer accounts loaded: {TOTAL_CUSTOMERS}")
+print(f"Travel route: {SOURCE} -> {DESTINATION}")
+print(f"Travel date: {TRAVEL_DATE}")
+print("=======================================\n")
 
 
-# --------------------------------------------------
-# CONTENTION COUNTER
-# --------------------------------------------------
+# ==========================================================
+# 3. TEST STATISTICS
+# ==========================================================
 
-conflict_count = 0
+stats_lock = threading.Lock()
 
-conflict_lock = threading.Lock()
+statistics = {
+    "login_success": 0,
+    "login_failed": 0,
+    "journey_found": 0,
+    "journey_not_found": 0,
+    "seat_conflicts": 0,
+    "seat_hold_success": 0,
+    "seat_hold_failed": 0,
+    "booking_success": 0,
+    "booking_failed": 0
+}
 
 
-def record_conflict():
-
-    global conflict_count
-
-    with conflict_lock:
-        conflict_count += 1
+def update_stat(stat_name):
+    with stats_lock:
+        statistics[stat_name] += 1
 
 
 @events.test_start.add_listener
-def reset_test_statistics(environment, **kwargs):
-
-    global conflict_count
-
-    with conflict_lock:
-        conflict_count = 0
+def reset_statistics(environment, **kwargs):
+    with stats_lock:
+        for key in statistics:
+            statistics[key] = 0
+    print("\nStarting BusFlow load test...\n")
 
 
 @events.test_stop.add_listener
-def display_test_statistics(environment, **kwargs):
+def display_statistics(environment, **kwargs):
+    print("\n")
+    print("=" * 55)
+    print("              BUSFLOW LOAD TEST REPORT")
+    print("=" * 55)
 
-    print("\n========== BUSFLOW CONTENTION REPORT ==========")
+    with stats_lock:
+        for key, value in statistics.items():
+            print(f"{key.replace('_', ' ').title():30}: {value}")
 
-    print("Seat conflicts encountered:", conflict_count)
+    print("=" * 55)
+    print(f"Customer accounts available: {TOTAL_CUSTOMERS}")
+    print("=" * 55)
 
-    print("These conflicts were handled through retry logic.")
 
-
-# --------------------------------------------------
-# LOCUST CUSTOMER
-# --------------------------------------------------
+# ==========================================================
+# 4. CUSTOMER SIMULATION
+# ==========================================================
 
 class BusCustomer(HttpUser):
-
-    # Wait between customer actions
-    wait_time = between(1, 3)
+    wait_time = between(MIN_WAIT, MAX_WAIT)
 
     def on_start(self):
+        self.booking_done = False
+        self.journey_id = None
 
-        # Each virtual customer receives a separate account.
         try:
             self.customer = customer_queue.get_nowait()
-
         except queue.Empty:
-            print("No more customer accounts available.")
+            print("[ACCOUNT POOL EMPTY] No more customer accounts.")
             raise StopUser()
 
         self.email = self.customer["email"]
-
         self.password = self.customer["password"]
 
-        self.journey_id = None
+        print(f"[CUSTOMER STARTED] {self.email}")
 
-        self.booking_attempted = False
-        
-        # Each Locust user has its own HTTP client and cookies.
-        # Login as an independent BusFlow customer.
+        # Login
         with self.client.post(
             "/api/auth/login",
             json={
@@ -121,56 +153,50 @@ class BusCustomer(HttpUser):
             name="/api/auth/login",
             catch_response=True
         ) as response:
-
             if response.status_code == 200:
-
                 response.success()
-
+                update_stat("login_success")
                 print(f"[LOGIN SUCCESS] {self.email}")
-
             else:
-
                 response.failure(
                     f"Login failed: HTTP {response.status_code}"
                 )
-
+                update_stat("login_failed")
                 print(
-                    f"[LOGIN FAILED] {self.email}: "
-                    f"{response.text}"
+                    f"[LOGIN FAILED] {self.email} | "
+                    f"Status: {response.status_code} | "
+                    f"Response: {response.text[:150]}"
                 )
+                # Keep user idle instead of StopUser() so Locust
+                # does not spawn a replacement beyond 100 total attempts.
+                self.booking_done = True
 
-                raise StopUser()
-
-    # --------------------------------------------------
-    # RANDOM SEAT SELECTION AND RETRY
-    # --------------------------------------------------
+    # ======================================================
+    # 5. FETCH AND HOLD AN AVAILABLE SEAT
+    # ======================================================
 
     def pick_and_hold_seat(self):
-
-        for attempt in range(MAX_SEAT_RETRIES):
-
-            # 1. Fetch current seat availability
-
+        for attempt in range(1, MAX_SEAT_RETRIES + 1):
             with self.client.get(
                 f"/api/journeys/{self.journey_id}/seats",
                 name="/api/journeys/[id]/seats",
                 catch_response=True
             ) as seat_response:
-
                 if seat_response.status_code != 200:
-
                     seat_response.failure(
-                        f"Seat retrieval failed: "
-                        f"HTTP {seat_response.status_code}"
+                        f"Seat retrieval failed: HTTP {seat_response.status_code}"
                     )
+                    update_stat("seat_hold_failed")
+                    return None
 
+                try:
+                    seats = seat_response.json().get("seats", [])
+                except ValueError:
+                    seat_response.failure("Invalid seat response")
+                    update_stat("seat_hold_failed")
                     return None
 
                 seat_response.success()
-
-                seats = seat_response.json().get("seats", [])
-
-            # 2. Find available seats
 
             available_seats = [
                 seat["seat_id"]
@@ -179,16 +205,11 @@ class BusCustomer(HttpUser):
             ]
 
             if not available_seats:
-
-                print(f"[SOLD OUT] {self.email}")
-
+                print(f"[SOLD OUT] {self.email} | Journey ID: {self.journey_id}")
+                update_stat("seat_hold_failed")
                 return None
 
-            # 3. Randomly select one available seat
-
             chosen_seat = random.choice(available_seats)
-
-            # 4. Try to hold the selected seat
 
             with self.client.post(
                 "/api/seat-holds",
@@ -199,79 +220,51 @@ class BusCustomer(HttpUser):
                 name="/api/seat-holds",
                 catch_response=True
             ) as hold_response:
-
                 if hold_response.status_code in (200, 201):
-
-                    hold_response.success()
-
-                    hold_data = hold_response.json()
+                    try:
+                        hold_data = hold_response.json()
+                    except ValueError:
+                        hold_response.failure("Invalid seat hold response")
+                        update_stat("seat_hold_failed")
+                        return None
 
                     holds = hold_data.get("holds", [])
-
                     if holds:
-
-                        print(
-                            f"[SEAT HELD] {self.email} | "
-                            f"Seat ID: {chosen_seat}"
-                        )
-
+                        hold_response.success()
+                        update_stat("seat_hold_success")
+                        print(f"[SEAT HELD] {self.email} | Seat ID: {chosen_seat}")
                         return holds
 
-                    hold_response.failure(
-                        "Hold response did not contain hold IDs"
-                    )
-
+                    hold_response.failure("Hold response did not contain hold IDs")
+                    update_stat("seat_hold_failed")
                     return None
 
                 elif hold_response.status_code == 409:
-
-                    # Another customer acquired the seat first.
-                    # This is an expected concurrency conflict.
-
                     hold_response.success()
-
-                    record_conflict()
-
+                    update_stat("seat_conflicts")
                     print(
                         f"[CONFLICT] {self.email} | "
-                        f"Seat ID: {chosen_seat} | "
-                        f"Retry: {attempt + 1}"
+                        f"Seat ID: {chosen_seat} | Attempt: {attempt}"
                     )
-
                 else:
-
                     hold_response.failure(
-                        f"Unexpected hold error: "
-                        f"HTTP {hold_response.status_code}"
+                        f"Unexpected hold error: HTTP {hold_response.status_code}"
                     )
-
+                    update_stat("seat_hold_failed")
                     return None
 
         print(
-            f"[RETRY EXHAUSTED] {self.email} "
-            "could not hold a seat."
+            f"[RETRY EXHAUSTED] {self.email} | "
+            f"Could not hold a seat after {MAX_SEAT_RETRIES} attempts."
         )
-
+        update_stat("seat_hold_failed")
         return None
 
-    @task
-    def browse_and_book(self):
+    # ======================================================
+    # 6. SEARCH JOURNEYS
+    # ======================================================
 
-        # --------------------------------------------------
-        # 1. stop AFTER THE FIRST BOOKING ATTEMPT
-        # --------------------------------------------------
-
-        if self.booking_attempted:
-            raise StopUser()
-
-        # Prevent repeated booking attempts.
-        self.booking_attempted = True
-
-
-        # --------------------------------------------------
-        # 2. SEARCH JOURNEYS
-        # --------------------------------------------------
-
+    def search_journey(self):
         with self.client.get(
             "/api/journeys/search",
             params={
@@ -281,65 +274,35 @@ class BusCustomer(HttpUser):
             },
             name="/api/journeys/search",
             catch_response=True
-        ) as search_response:
-
-            if search_response.status_code != 200:
-
-                search_response.failure(
-                    f"Journey search failed: HTTP {search_response.status_code}"
+        ) as response:
+            if response.status_code != 200:
+                response.failure(
+                    f"Journey search failed: HTTP {response.status_code}"
                 )
-                self.booking_attempted = True
-                return
+                return None
 
-            journeys = search_response.json().get("journeys", [])
+            try:
+                journeys = response.json().get("journeys", [])
+            except ValueError:
+                response.failure("Invalid journey search response")
+                return None
 
             if not journeys:
+                response.failure("No journeys found")
+                return None
 
-                search_response.failure("No journeys found")
-
-                self.booking_attempted = True
-                return
-
-            # --------------------------------------------------
-            # 3. SELECT A JOURNEY
-            # --------------------------------------------------
+            response.success()
+            update_stat("journey_found")
 
             selected_journey = random.choice(journeys)
+            return int(selected_journey["journey_id"])
 
-            self.journey_id = int(selected_journey["journey_id"])
+    # ======================================================
+    # 7. CONFIRM BOOKING
+    # ======================================================
 
-            search_response.success()
-
-            print(
-                f"[JOURNEY SELECTED] {self.email} | "
-                f"Journey ID: {self.journey_id}"
-            )
-
-        # Mark the booking attempt after selecting a valid journey.
-        self.booking_attempted = True
-
-        # --------------------------------------------------
-        # 4. HOLD A SEAT
-        # --------------------------------------------------
-
-        holds = self.pick_and_hold_seat()
-
-        if not holds:
-
-            print(
-                f"[HOLD FAILED] {self.email} | "
-                f"Journey ID: {self.journey_id}"
-            )
-            return
-
-        # --------------------------------------------------
-        # 5. CONFIRM BOOKING
-        # --------------------------------------------------
-
-        hold_ids = [
-            int(item["hold_id"])
-            for item in holds
-        ]
+    def confirm_booking(self, holds):
+        hold_ids = [int(item["hold_id"]) for item in holds]
 
         with self.client.post(
             "/api/bookings",
@@ -349,25 +312,58 @@ class BusCustomer(HttpUser):
             },
             name="/api/bookings",
             catch_response=True
-        ) as booking_response:
-
-            if booking_response.status_code in (200, 201):
-
-                booking_response.success()
-
+        ) as response:
+            if response.status_code in (200, 201):
+                response.success()
+                update_stat("booking_success")
                 print(
                     f"[BOOKING SUCCESS] {self.email} | "
                     f"Journey ID: {self.journey_id}"
                 )
+                return True
 
-            else:
+            response.failure(
+                f"Booking failed: HTTP {response.status_code}"
+            )
+            update_stat("booking_failed")
+            print(
+                f"[BOOKING FAILED] {self.email} | "
+                f"Status: {response.status_code} | "
+                f"Response: {response.text[:200]}"
+            )
+            return False
 
-                booking_response.failure(
-                    f"Booking failed: HTTP {booking_response.status_code}"
-                )
+    # ======================================================
+    # 8. MAIN CUSTOMER BOOKING WORKFLOW
+    # ======================================================
 
-                print(
-                    f"[BOOKING FAILED] {self.email}: "
-                    f"{booking_response.text}"
-                )
-        raise StopUser()
+    @task
+    def browse_and_book(self):
+        # Stay idle after the single attempt so Locust doesn't respawn users.
+        if self.booking_done:
+            return
+
+        self.booking_done = True
+
+        print(f"\n[BOOKING PROCESS STARTED] {self.email}")
+
+        # Step 1: Search for a journey.
+        self.journey_id = self.search_journey()
+        if self.journey_id is None:
+            update_stat("journey_not_found")
+            print(f"[NO JOURNEY] {self.email}")
+            return
+
+        print(
+            f"[JOURNEY SELECTED] {self.email} | "
+            f"Journey ID: {self.journey_id}"
+        )
+
+        # Step 2: Hold an available seat.
+        holds = self.pick_and_hold_seat()
+        if not holds:
+            print(f"[HOLD FAILED] {self.email}")
+            return
+
+        # Step 3: Confirm the booking.
+        self.confirm_booking(holds)
