@@ -38,7 +38,7 @@ def check_allocate_buses(journey_id):
         raise Exception("System config not found")
 
     trigger_journey = db.session.execute(text('''
-        select journey_id,dept_time from journeys where journey_id = :journey_id and status = 'SCHEDULED'
+        select journey_id,dept_time,route_id from journeys where journey_id = :journey_id and status = 'SCHEDULED'
     '''),{
         "journey_id" : journey_id
     }).first()
@@ -48,30 +48,63 @@ def check_allocate_buses(journey_id):
 
     travel_date = trigger_journey.dept_time.date()
 
+    # daily_capacity = db.session.execute(
+    #     text("""
+    #         select
+    #             coalesce(sum((
+    #                 select count(*)
+    #                 from seats s
+    #                 where s.bus_id = j.bus_id
+    #                   and s.seat_status = 'ACTIVE'
+    #             )), 0) as total_seats,
+
+    #             coalesce(sum((
+    #                 select count(*)
+    #                 from bookings b
+    #                 where b.journey_id = j.journey_id
+    #                   and b.booking_status = 'CONFIRMED'
+    #             )), 0) as total_bookings
+
+    #         from journeys j
+    #         where j.status = 'SCHEDULED'
+    #           and j.dept_time >= cast(:travel_date as date)
+    #           and j.dept_time < cast(:travel_date as date)
+    #                               + interval '1 day'
+    #     """),
+    #     {"travel_date": travel_date}
+    # ).first()
     daily_capacity = db.session.execute(
         text("""
-            select
-                coalesce(sum((
-                    select count(*)
-                    from seats s
-                    where s.bus_id = j.bus_id
-                      and s.seat_status = 'ACTIVE'
-                )), 0) as total_seats,
+            SELECT
+                COALESCE(SUM((
+                    SELECT COUNT(*)
+                    FROM seats s
+                    WHERE s.bus_id = j.bus_id
+                    AND s.seat_status = 'ACTIVE'
+                )), 0) AS total_seats,
 
-                coalesce(sum((
-                    select count(*)
-                    from bookings b
-                    where b.journey_id = j.journey_id
-                      and b.booking_status = 'CONFIRMED'
-                )), 0) as total_bookings
+                COALESCE(SUM((
+                    SELECT COUNT(*)
+                    FROM bookings b
+                    WHERE b.journey_id = j.journey_id
+                    AND b.booking_status = 'CONFIRMED'
+                )), 0) AS total_bookings
 
-            from journeys j
-            where j.status = 'SCHEDULED'
-              and j.dept_time >= cast(:travel_date as date)
-              and j.dept_time < cast(:travel_date as date)
-                                  + interval '1 day'
+            FROM journeys j
+
+            WHERE j.status = 'SCHEDULED'
+
+            AND j.route_id = :route_id
+
+            AND j.dept_time >= CAST(:travel_date AS date)
+
+            AND j.dept_time < CAST(:travel_date AS date)
+                                + INTERVAL '1 day'
         """),
-        {"travel_date": travel_date}
+        {
+            "travel_date": travel_date,
+            "route_id": trigger_journey.route_id
+        }
     ).first()
 
 
@@ -95,33 +128,33 @@ def check_allocate_buses(journey_id):
         return {"allocated": False, "load_factor": round(loadfactor, 4),"reason": "Maximum bus limit reached"
         }
 
-    busiest_route = db.session.execute(
-    text("""
-        select
-            j.route_id,
-            count(b.booking_id) as confirmed_bookings
-        from journeys j
-        left join bookings b
-            on b.journey_id = j.journey_id
-            and b.booking_status = 'CONFIRMED'
-        where j.status = 'SCHEDULED'
-          and j.dept_time >= cast(:travel_date as date)
-          and j.dept_time < cast(:travel_date as date)
-                              + interval '1 day'
-        group by j.route_id
-        order by confirmed_bookings desc, j.route_id
-        limit 1
-    """),
-    {"travel_date": travel_date}
-).first()
+#     busiest_route = db.session.execute(
+#     text("""
+#         select
+#             j.route_id,
+#             count(b.booking_id) as confirmed_bookings
+#         from journeys j
+#         left join bookings b
+#             on b.journey_id = j.journey_id
+#             and b.booking_status = 'CONFIRMED'
+#         where j.status = 'SCHEDULED'
+#           and j.dept_time >= cast(:travel_date as date)
+#           and j.dept_time < cast(:travel_date as date)
+#                               + interval '1 day'
+#         group by j.route_id
+#         order by confirmed_bookings desc, j.route_id
+#         limit 1
+#     """),
+#     {"travel_date": travel_date}
+# ).first()
 
-    if not busiest_route or busiest_route.confirmed_bookings == 0:
-        return {
-            "allocated": False,
-            "reason": "No route has confirmed bookings"
-        }
+#     if not busiest_route or busiest_route.confirmed_bookings == 0:
+#         return {
+#             "allocated": False,
+#             "reason": "No route has confirmed bookings"
+#         }
 
-    route_id = busiest_route.route_id
+    route_id = trigger_journey.route_id
     selected_journey = db.session.execute( #most booked journey
     text("""
         select
